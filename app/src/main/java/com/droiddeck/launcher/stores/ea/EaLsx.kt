@@ -26,7 +26,7 @@ object EaLsx {
     private const val CHALLENGE_VERSION = "10,5,30,15625"
     private const val LANGUAGES = "ar_SA,de_DE,en_US,es_ES,es_MX,fr_FR,it_IT,ja_JP,ko_KR,pl_PL,pt_BR,ru_RU,zh_CN,zh_TW"
     private val CLIENT_NAME = Regex("[A-Za-z0-9._-]{1,128}")
-    private const val ACCOUNT_CHANGED = "refused, the EA account changed since launch"
+    private const val SIGN_IN_CHANGED = "refused, the EA sign-in changed since launch"
     /** EA's own launcher and web clients. Their codes act for the whole account, so no session gets one. */
     private val LAUNCHER_CLIENTS = setOf(EaAuth.CLIENT_ID, "ORIGIN_PC", "ORIGIN_JS_SDK", "ORIGIN_SPA_ID")
 
@@ -53,7 +53,6 @@ object EaLsx {
         val token: String = "",
         val tokenExpiresAt: Long = 0L,
         val contentIds: Set<String> = emptySet(),
-        val userId: String = "",
         val signIns: Int = EaAuth.signIns,
     ) {
         val validToken: String? get() = token.takeIf { it.isNotEmpty() && System.currentTimeMillis() < tokenExpiresAt }
@@ -63,8 +62,7 @@ object EaLsx {
     class Message(val recipient: String, val id: String, val name: String, val attrs: Map<String, String>, val children: List<Pair<String, String>>)
 
     interface Account {
-        /** Null when no account is saved. */
-        val userId: String?
+        val userId: String
         val personaId: String
         val persona: String
         fun authCode(clientId: String, scope: String?): String
@@ -457,9 +455,9 @@ object EaLsx {
             "RequestLicense" -> {
                 if (isFirst(session)) session.askedLicence = true
                 val token = who?.takeIf { isFirst(session) }?.let { first ->
-                    val license = if (sameAccount(first)) first.license(g?.contentId.orEmpty(), m.attrs["RequestTicket"].orEmpty(), m.attrs["TicketEngine"].orEmpty()) else null
-                    if (sameAccount(first)) license?.takeIf { isFirst(session) }
-                    else null.also { note("session ${session.number} RequestLicense $ACCOUNT_CHANGED") }
+                    val license = if (sameSignIn()) first.license(g?.contentId.orEmpty(), m.attrs["RequestTicket"].orEmpty(), m.attrs["TicketEngine"].orEmpty()) else null
+                    if (sameSignIn()) license?.takeIf { isFirst(session) }
+                    else null.also { note("session ${session.number} RequestLicense $SIGN_IN_CHANGED") }
                 }
                 tag("RequestLicenseResponse", "License" to token.orEmpty())
             }
@@ -488,16 +486,12 @@ object EaLsx {
         }
     }
 
-    /** The saved account is still the launch's. A launch without a user id accepts the one a refresh fills in. */
-    private fun sameAccount(who: Account): Boolean {
-        val launch = game ?: return false
-        val userId = who.userId ?: return false
-        return if (launch.userId.isNotEmpty()) userId == launch.userId else launch.signIns == EaAuth.signIns
-    }
+    /** No sign-in or sign-out since the launch was prepared. A token refresh is neither. */
+    private fun sameSignIn() = game?.signIns == EaAuth.signIns
 
     private fun refusal(session: Session, who: Account?): String? = when {
         who == null || !session.trusted -> "refused as untrusted"
-        !sameAccount(who) -> ACCOUNT_CHANGED
+        !sameSignIn() -> SIGN_IN_CHANGED
         else -> null
     }
 
@@ -510,9 +504,9 @@ object EaLsx {
         return result.onSuccess { log(granted(it)) }.onFailure { log("failed at EA (${safeReason(it)})") }.getOrNull()
     }
 
-    internal class AppAccount(private val app: Context) : Account {
+    private class AppAccount(private val app: Context) : Account {
         private val saved get() = EaAuth.load(app)
-        override val userId: String? get() = saved?.userId
+        override val userId: String get() = saved?.userId.orEmpty()
         override val personaId: String get() = saved?.personaId.orEmpty()
         override val persona: String get() = saved?.eaId?.ifEmpty { null } ?: saved?.displayName.orEmpty()
 

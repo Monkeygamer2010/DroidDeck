@@ -74,6 +74,9 @@ object EaAuth {
 
     fun load(context: Context): Account? = StoreAccounts.read(context.applicationContext, Store.EA)?.let(::fromJson)
 
+    /** The saved account and [signIns] read together, so a sign-in cannot fall between them. */
+    internal fun loadWithSignIns(context: Context): Pair<Account, Int>? = synchronized(refreshLock) { load(context)?.let { it to signIns } }
+
     private fun deviceId(context: Context): String {
         val prefs = EaPrefs.get(context)
         prefs.getString("device", null)?.let { return it }

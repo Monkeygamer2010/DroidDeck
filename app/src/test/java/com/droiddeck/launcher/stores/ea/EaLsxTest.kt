@@ -1,7 +1,9 @@
 package com.droiddeck.launcher.stores.ea
 
+import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.stores.Store
 import com.droiddeck.launcher.stores.StoreAccounts
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -15,6 +17,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.shadows.ShadowLog
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -22,7 +25,7 @@ import java.net.Socket
 @RunWith(RobolectricTestRunner::class)
 class EaLsxTest {
     private class FakeAccount : EaLsx.Account {
-        override var userId: String? = ACCOUNT_ID
+        override val userId = ACCOUNT_ID
         var duringCall: () -> Unit = {}
         override val personaId = "1000000000043"
         override val persona = "SecretPersona"
@@ -112,7 +115,7 @@ class EaLsxTest {
     private companion object {
         const val ACCOUNT_ID = "1000000000042"
         const val OTHER_ID = "2000000000099"
-        const val CHANGED = "refused, the EA account changed since launch"
+        const val CHANGED = "refused, the EA sign-in changed since launch"
         const val NO_TOKEN = "<AuthToken value=\"\"/>"
         const val NO_LICENCE = "<RequestLicenseResponse License=\"\"/>"
         const val LICENCE = "<RequestLicenseResponse License=\"secret-licence\"/>"
@@ -120,6 +123,7 @@ class EaLsxTest {
     }
 
     private val account = FakeAccount()
+    private val app get() = RuntimeEnvironment.getApplication()
     private val peers = ArrayList<Peer>()
     private val granted = "<AuthCode value=\"secret-code\"/>"
     private val refused = "<AuthCode value=\"invalid\"/>"
@@ -132,11 +136,52 @@ class EaLsxTest {
     @After fun end() {
         peers.forEach { it.close() }
         EaLsx.stop()
+        EaAuth.signOut(app)
     }
 
-    private fun newLaunch(launchToken: String = "", userId: String = ACCOUNT_ID) {
+    private fun save(userId: String) = StoreAccounts.write(
+        app, Store.EA,
+        JSONObject().put("access_token", "a").put("expires_at", System.currentTimeMillis() + 3_600_000).put("user_id", userId),
+    )
+
+    private fun signInAgain(userId: String) {
+        EaAuth.signOut(app)
+        save(userId)
+    }
+
+    /** Prepares Steam's copy of the game as a launch does, running [meanwhile] while EA mints the launch token. */
+    private fun prepare(savedUserId: String, meanwhile: () -> Unit) {
+        save(savedUserId)
+        File(LinuxRuntime.rootDir(app), "root/ea-game").mkdirs()
+        val steam = JSONObject().put("folder", "/root/ea-game")
+            .put("offers", JSONArray().put("Origin.OFR.50.0003424")).put("contentIds", JSONArray().put("1035052"))
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val ea = Thread {
+                runCatching {
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        val head = StringBuilder()
+                        while (!head.endsWith("\r\n\r\n")) head.append(input.read().takeIf { it >= 0 }?.toChar() ?: break)
+                        meanwhile()
+                        val location = "http://127.0.0.1/success#access_token=secret-launch-token"
+                        socket.getOutputStream().write("HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            try {
+                EaAuth.mintUrl = "http://127.0.0.1:${server.localPort}/"
+                assertTrue(EaLaunch.prepare(app, JSONObject().put("steam", steam)).getBoolean("ok"))
+            } finally {
+                EaAuth.mintUrl = EaAuth.AUTH_URL
+            }
+            ea.join(10_000)
+        }
+        EaLsx.account = account
+    }
+
+    private fun newLaunch(launchToken: String = "") {
         EaLsx.stop()
-        EaLsx.game = EaLsx.Game("Origin.OFR.50.0003424", "1035052", "Game", "1", "en_US", null, 1, launchToken, Long.MAX_VALUE, userId = userId)
+        EaLsx.game = EaLsx.Game("Origin.OFR.50.0003424", "1035052", "Game", "1", "en_US", null, 1, launchToken, Long.MAX_VALUE)
         EaLsx.account = account
     }
 
@@ -234,73 +279,72 @@ class EaLsxTest {
         assertEquals(granted, connect().challenge().code())
     }
 
-    @Test fun anAccountChangeRefusesBothSessions() {
+    @Test fun aSignOutRefusesBothSessions() {
         val first = activation()
         val game = connect().challenge()
-        for (now in listOf(OTHER_ID, "", null)) {
-            account.userId = now
-            for (peer in listOf(first, game)) {
-                assertEquals(refused, peer.code())
-                assertEquals(NO_ROWS, peer.ask("<QueryEntitlements Group=\"g\"/>"))
-                assertEquals(NO_TOKEN, peer.ask("<GetAuthToken/>"))
-                assertEquals(NO_LICENCE, peer.licence())
-            }
+        EaAuth.signOut(app)
+        for (peer in listOf(first, game)) {
+            assertEquals(refused, peer.code())
+            assertEquals(NO_ROWS, peer.ask("<QueryEntitlements Group=\"g\"/>"))
+            assertEquals(NO_TOKEN, peer.ask("<GetAuthToken/>"))
+            assertEquals(NO_LICENCE, peer.licence())
         }
         assertEquals(emptyList<String>(), account.codesAsked)
         assertEquals(0, account.tokens)
         assertEquals(1, account.licences)
-        for (request in listOf("GetAuthCode (client GAME-CLIENT)", "QueryEntitlements")) {
-            for (peer in listOf(first, game)) assertEquals(3, loggedWith("session ${peer.session.number} $request $CHANGED"))
+        for (peer in listOf(first, game)) {
+            assertEquals(1, loggedWith("session ${peer.session.number} GetAuthCode (client GAME-CLIENT) $CHANGED"))
+            assertEquals(1, loggedWith("session ${peer.session.number} QueryEntitlements $CHANGED"))
         }
-        assertEquals(3, loggedWith("session ${first.session.number} GetAuthToken $CHANGED"))
-        assertEquals(3, loggedWith("session ${first.session.number} RequestLicense $CHANGED"))
+        assertEquals(1, loggedWith("session ${first.session.number} GetAuthToken $CHANGED"))
+        assertEquals(1, loggedWith("session ${first.session.number} RequestLicense $CHANGED"))
         val all = logged().joinToString("\n")
-        assertFalse(all, ACCOUNT_ID in all || OTHER_ID in all)
+        assertFalse(all, ACCOUNT_ID in all)
     }
 
-    @Test fun whatEaReturnsIsDroppedIfTheAccountChangesMeanwhile() {
-        val first = activation()
-        account.duringCall = { account.userId = OTHER_ID }
+    @Test fun aSwitchDuringLaunchPreparationIsRefused() {
+        prepare("") { signInAgain(OTHER_ID) }
+        assertEquals(OTHER_ID, EaAuth.load(app)?.userId)
+        val first = connect().challenge()
         assertEquals(refused, first.code())
-        account.userId = ACCOUNT_ID
-        assertEquals(NO_LICENCE, first.licence())
+        assertEquals(NO_TOKEN, first.ask("<GetAuthToken/>"))
+        assertEquals(emptyList<String>(), account.codesAsked)
+        assertEquals(1, loggedWith("GetAuthCode (client GAME-CLIENT) $CHANGED"))
     }
 
-    @Test fun aTokenRefreshIsNotAnAccountChange() {
-        val app = RuntimeEnvironment.getApplication()
-        fun save(userId: String) = StoreAccounts.write(
-            app, Store.EA,
-            JSONObject().put("access_token", "a").put("expires_at", System.currentTimeMillis() + 3_600_000).put("user_id", userId),
-        )
-        fun session(launchUserId: String): Peer {
-            newLaunch("secret-launch-token", launchUserId)
-            EaLsx.account = EaLsx.AppAccount(app)
-            return connect().challenge()
+    @Test fun aSwitchAwayAndBackDuringARequestIsRefused() {
+        val switch = {
+            signInAgain(OTHER_ID)
+            signInAgain(ACCOUNT_ID)
         }
-        val token = "<AuthToken value=\"secret-launch-token\"/>"
-        try {
-            save(ACCOUNT_ID)
-            val known = session(ACCOUNT_ID)
-            assertTrue(EaAuth.storeRefreshed(app, "b", 3600, "r2"))
-            assertEquals(token, known.ask("<GetAuthToken/>"))
-            EaAuth.signOut(app)
-            assertEquals(NO_TOKEN, known.ask("<GetAuthToken/>"))
-            save(OTHER_ID)
-            assertEquals(NO_TOKEN, known.ask("<GetAuthToken/>"))
-            save(ACCOUNT_ID)
-            assertEquals(token, known.ask("<GetAuthToken/>"))
+        activation()
+        val game = connect().challenge()
+        account.duringCall = switch
+        assertEquals(refused, game.code())
+        assertEquals(listOf("GAME-CLIENT"), account.codesAsked)
 
-            save("")
-            val unnamed = session("")
-            assertEquals(token, unnamed.ask("<GetAuthToken/>"))
-            assertTrue(EaAuth.storeRefreshed(app, "c", 3600, "r3", EaApi.Player(ACCOUNT_ID, "p", "name", "id")))
-            assertEquals(token, unnamed.ask("<GetAuthToken/>"))
-            EaAuth.signOut(app)
-            save(OTHER_ID)
-            assertEquals(NO_TOKEN, unnamed.ask("<GetAuthToken/>"))
-        } finally {
-            EaAuth.signOut(app)
-        }
+        account.duringCall = {}
+        newLaunch()
+        val first = activation()
+        account.duringCall = switch
+        assertEquals(NO_LICENCE, first.licence())
+        assertEquals(3, account.licences)
+    }
+
+    @Test fun aTokenRefreshIsStillAccepted() {
+        var refreshes = 0
+        val refresh = { if (EaAuth.storeRefreshed(app, "b", 3600, "r2")) refreshes++ }
+        prepare(ACCOUNT_ID) { refresh() }
+        val first = activation()
+        val game = connect().challenge()
+        assertEquals("<AuthToken value=\"secret-launch-token\"/>", first.ask("<GetAuthToken/>"))
+        refresh()
+        assertEquals(granted, first.code())
+        account.duringCall = { refresh() }
+        assertEquals(granted, game.code())
+        assertEquals(LICENCE, first.licence())
+        assertTrue(game.ask("<QueryEntitlements Group=\"g\"/>").contains("secret-entitlement-1"))
+        assertEquals(4, refreshes)
     }
 
     @Test fun aRepeatedChallengeKeepsBothSessionsTrusted() {
